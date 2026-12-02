@@ -68,6 +68,13 @@ struct SimulationParams {
   bool fixed_shuffle = false;
   bool zero_init = false;
   bool eval_selfrep = false;
+  // Copy-error knob (BFF family only). Probability that a copy op ('.' or
+  // ',') writes a uniformly random byte instead of the source byte;
+  // denominator 1<<30, like mutation_prob. track_copies enables counting
+  // copy ops/errors (and the extra CSV columns); when false, the original
+  // code path runs unchanged.
+  uint32_t copy_error_prob = 0;
+  bool track_copies = false;
   std::vector<std::vector<uint32_t>> allowed_interactions;
 };
 
@@ -88,6 +95,10 @@ struct SimulationState {
   std::array<std::pair<std::string, float>, 16> frequent_bytes;
   std::array<std::pair<std::string, float>, 16> uncommon_bytes;
   std::vector<size_t> replication_per_prog;
+  // Copy ops executed / copy errors injected since the previous callback
+  // (only filled when SimulationParams::track_copies is set).
+  unsigned long long copy_ops = 0;
+  unsigned long long copy_errors = 0;
 };
 
 struct LanguageInterface {
@@ -108,6 +119,7 @@ struct LanguageInterface {
   virtual size_t EvalParsedSelfrep(std::vector<uint8_t> &parsed, size_t epoch,
                                    size_t seed, bool debug) = 0;
   virtual std::vector<uint8_t> Parse(const std::string& program) = 0;
+  virtual bool SupportsCopyError() const { return false; }
 };
 
 template <typename Language>
@@ -128,6 +140,7 @@ struct Simulation : public LanguageInterface {
   size_t EvalParsedSelfrep(std::vector<uint8_t> &parsed, size_t epoch,
                            size_t seed, bool debug) override;
   std::vector<uint8_t> Parse(const std::string& program) override;
+  bool SupportsCopyError() const override;
 };
 
 void RegisterLanguage(const char *lang,

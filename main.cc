@@ -181,6 +181,10 @@ FLAG(size_t, num, 128 * 1024, "number of programs to evolve");
 FLAG(std::optional<size_t>, max_epochs, std::nullopt, "max epochs");
 FLAG(size_t, seed, 0, "seed");
 FLAG(double, mutation_prob, 1.0 / (256 * 16), "mutation_prob");
+FLAG(std::optional<double>, copy_error_prob, std::nullopt,
+     "probability in [0,1] that a BFF copy op writes a random byte instead "
+     "of the copied one; if set (even to 0), copy_ops,copy_errors columns "
+     "are added to the log");
 FLAG(std::optional<double>, stopping_bpb, std::nullopt,
      "bits per byte below which to stop execution");
 FLAG(std::optional<std::string>, initial_program, std::nullopt,
@@ -228,6 +232,15 @@ int main(int argc, char **argv) {
   params.fixed_shuffle = GetFlag(FLAGS_fixed_shuffle);
   params.zero_init = GetFlag(FLAGS_zero_init);
   params.eval_selfrep = GetFlag(FLAGS_eval_selfrep);
+  std::optional<double> copy_error_prob = GetFlag(FLAGS_copy_error_prob);
+  if (copy_error_prob.has_value()) {
+    if (!(*copy_error_prob >= 0.0 && *copy_error_prob <= 1.0)) {
+      fprintf(stderr, "copy_error_prob must be in [0, 1]\n");
+      return 1;
+    }
+    params.copy_error_prob = std::round(*copy_error_prob * (1 << 30));
+    params.track_copies = true;
+  }
   params.save_to = GetFlag(FLAGS_checkpoint_dir);
   params.save_interval = GetFlag(FLAGS_save_interval);
   if (params.fixed_shuffle &&
@@ -326,6 +339,11 @@ int main(int argc, char **argv) {
   auto run_flag = GetFlag(FLAGS_run);
   auto lang = GetFlag(FLAGS_lang);
   const LanguageInterface *language = GetLanguage(lang);
+  if (params.track_copies && !language->SupportsCopyError()) {
+    fprintf(stderr, "copy_error_prob is not supported for language %s\n",
+            lang.c_str());
+    return 1;
+  }
   if (run_flag.has_value()) {
     printf("%s", ResetColors());
     language->RunSingleProgram(run_flag.value(), GetFlag(FLAGS_run_steps),
@@ -336,9 +354,11 @@ int main(int argc, char **argv) {
       logfile = CheckFopen(log_to->c_str(), "w");
       if (params.eval_selfrep) {
         fprintf(logfile,
-                "epoch,brotli_size,soup_size,higher_entropy,number_selfreps\n");
+                "epoch,brotli_size,soup_size,higher_entropy,number_selfreps%s\n",
+                params.track_copies ? ",copy_ops,copy_errors" : "");
       } else {
-        fprintf(logfile, "epoch,brotli_size,soup_size,higher_entropy\n");
+        fprintf(logfile, "epoch,brotli_size,soup_size,higher_entropy%s\n",
+                params.track_copies ? ",copy_ops,copy_errors" : "");
       }
     }
 
@@ -390,13 +410,17 @@ int main(int argc, char **argv) {
 
       if (logfile) {
         if (params.eval_selfrep) {
-          fprintf(logfile, "%zu,%zu,%zu,%f,%d\n", state.epoch,
+          fprintf(logfile, "%zu,%zu,%zu,%f,%d", state.epoch,
                   state.brotli_size, state.soup.size() / kSingleTapeSize,
                   state.higher_entropy, repl_count);
         } else {
-          fprintf(logfile, "%zu,%zu,%zu,%f\n", state.epoch, state.brotli_size,
+          fprintf(logfile, "%zu,%zu,%zu,%f", state.epoch, state.brotli_size,
                   state.soup.size() / kSingleTapeSize, state.higher_entropy);
         }
+        if (params.track_copies) {
+          fprintf(logfile, ",%llu,%llu", state.copy_ops, state.copy_errors);
+        }
+        fprintf(logfile, "\n");
         fflush(logfile);
       }
 

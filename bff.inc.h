@@ -21,6 +21,12 @@
 
 #include "common_language.h"
 
+#ifdef __CUDACC__
+#define CUBFF_NOINLINE __noinline__
+#else
+#define CUBFF_NOINLINE __attribute__((noinline))
+#endif
+
 namespace {
 
 enum BffOp {
@@ -53,6 +59,9 @@ __device__ __host__ uint32_t headpos(uint32_t b) {
 
 struct Bff {
   static const char *name();
+
+  // Opt in to the copy-error knob (see CopyErrorCtx in common_language.h).
+  static constexpr bool kSupportsCopyError = true;
 
 #ifndef BFF_CUSTOM_OPS
   static __device__ __host__ BffOp GetOpKind(char c) {
@@ -353,8 +362,31 @@ struct Bff {
                                      int &pc);
 #endif
 
+  // If `cectx` is non-null, every executed copy op ('.' kCopy01 or ','
+  // kCopy10, as classified by GetOpKind) is counted, and with probability
+  // cectx->prob / 2^30 its destination byte is replaced by a random byte. The
+  // destination is taken before the op runs, so this also covers the
+  // BFF_CUSTOM_LOGIC variants (bff8*, bff_selfmove), whose copy ops write to
+  // tape[head1] / tape[head0] respectively. With cectx == nullptr (the default)
+  // behaviour is exactly the original. The knob is a template parameter so
+  // that the default instantiation compiles to the original loop.
+  // Performance note (GCC, CPU build, measured on a Ryzen 5 5500): code
+  // layout matters a lot here. Keeping the default path out of line (as
+  // upstream GCC does) gives upstream speed; letting the knob path inline is
+  // ~20% faster for it. Hence the noinline wrapper on the default path only.
+  static __device__ CUBFF_NOINLINE size_t Evaluate(uint8_t *tape,
+                                                   size_t stepcount,
+                                                   bool debug) {
+    return EvaluateImpl<false>(tape, stepcount, debug, nullptr);
+  }
   static __device__ size_t Evaluate(uint8_t *tape, size_t stepcount,
-                                    bool debug) {
+                                    bool debug, CopyErrorCtx *cectx) {
+    return EvaluateImpl<true>(tape, stepcount, debug, cectx);
+  }
+
+  template <bool kCopyErr>
+  static __device__ size_t EvaluateImpl(uint8_t *tape, size_t stepcount,
+                                        bool debug, CopyErrorCtx *cectx) {
     size_t nskip = 0;
 
     int pos = 0;
@@ -371,8 +403,22 @@ struct Bff {
         PrintProgramInternal(head0_pos, head1_pos, pos, tape,
                              2 * kSingleTapeSize, nullptr, 0);
       }
+      int copy_dest = -1;
+      if constexpr (kCopyErr) {
+        BffOp kind = GetOpKind(tape[pos]);
+        if (kind == BffOp::kCopy01) {
+          copy_dest = head1_pos;
+        } else if (kind == BffOp::kCopy10) {
+          copy_dest = head0_pos;
+        }
+      }
       if (!EvaluateOne(tape, head0_pos, head1_pos, pos)) {
         nskip++;
+      }
+      if constexpr (kCopyErr) {
+        if (copy_dest >= 0) {
+          cectx->Apply(tape, copy_dest, i);
+        }
       }
       if (pos < 0) {
         i++;

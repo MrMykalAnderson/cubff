@@ -24,6 +24,7 @@
 #include <functional>
 #include <random>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "common.h"
@@ -135,6 +136,43 @@ inline __device__ __host__ uint64_t SplitMix64(uint64_t seed) {
   return z ^ (z >> 31);
 }
 
+// Copy-error knob. One context per interacting pair, per epoch. Random numbers
+// come from a dedicated counter-based stream: SplitMix64 of (per-epoch seed,
+// which already mixes the run seed and the epoch; pair index; step counter),
+// salted so it never coincides with the mutation stream. It is independent of
+// thread count and scheduling.
+struct CopyErrorCtx {
+  uint64_t key = 0;
+  uint32_t prob = 0;  // denominator 1<<30
+  unsigned long long copies = 0;
+  unsigned long long errors = 0;
+
+  __device__ __host__ static uint64_t MakeKey(uint64_t epoch_seed,
+                                              uint64_t pair_index) {
+    constexpr uint64_t kSalt = 0x636f70792d657272ULL;  // "copy-err"
+    return SplitMix64(SplitMix64(epoch_seed ^ kSalt) ^ pair_index);
+  }
+
+  // Called after a copy op wrote tape[dest] at step `step` of the interaction.
+  __device__ __host__ void Apply(uint8_t *tape, int dest, size_t step) {
+    copies++;
+    if (prob == 0) return;
+    uint64_t rng = SplitMix64(key + step);
+    uint64_t prob_rng = (rng >> 8) & ((1ULL << 30) - 1);
+    if (prob_rng < prob) {
+      tape[dest] = rng & 0xFF;  // uniform byte; 1/256 equal the original
+      errors++;
+    }
+  }
+};
+
+// Languages opt in by declaring `static constexpr bool kSupportsCopyError`.
+template <typename L, typename = void>
+struct SupportsCopyErrorT : std::false_type {};
+template <typename L>
+struct SupportsCopyErrorT<L, std::void_t<decltype(L::kSupportsCopyError)>>
+    : std::integral_constant<bool, L::kSupportsCopyError> {};
+
 template <typename Language>
 __global__ void InitPrograms(size_t seed, size_t num_programs,
                              uint8_t *programs, bool zero_init) {
@@ -154,12 +192,15 @@ __global__ void InitPrograms(size_t seed, size_t num_programs,
   }
 }
 
-template <typename Language>
+template <typename Language, bool kTrackCopies>
 __global__ void MutateAndRunPrograms(uint8_t *programs,
                                      const uint32_t *shuf_idx, size_t seed,
                                      uint32_t mutation_prob,
                                      unsigned long long *insn_count,
-                                     size_t num_programs, size_t num_indices) {
+                                     size_t num_programs, size_t num_indices,
+                                     uint32_t copy_error_prob,
+                                     unsigned long long *copy_count,
+                                     unsigned long long *copy_error_count) {
   size_t index = GetIndex();
   uint8_t tape[2 * kSingleTapeSize] = {};
   if (2 * index >= num_programs) return;
@@ -180,8 +221,15 @@ __global__ void MutateAndRunPrograms(uint8_t *programs,
   }
   bool debug = false;
   size_t ops;
+  [[maybe_unused]] CopyErrorCtx cectx;
   if (index < num_indices) {
-    ops = Language::Evaluate(tape, 8 * 1024, debug);
+    if constexpr (kTrackCopies) {
+      cectx.key = CopyErrorCtx::MakeKey(seed, index);
+      cectx.prob = copy_error_prob;
+      ops = Language::Evaluate(tape, 8 * 1024, debug, &cectx);
+    } else {
+      ops = Language::Evaluate(tape, 8 * 1024, debug);
+    }
   } else {
     ops = 0;
   }
@@ -190,6 +238,10 @@ __global__ void MutateAndRunPrograms(uint8_t *programs,
     programs[p2 * kSingleTapeSize + i] = tape[i + kSingleTapeSize];
   }
   IncreaseInsnCount(ops, insn_count);
+  if constexpr (kTrackCopies) {
+    IncreaseInsnCount(cectx.copies, copy_count);
+    IncreaseInsnCount(cectx.errors, copy_error_count);
+  }
 }
 
 template <typename Language>
@@ -310,6 +362,11 @@ void Simulation<Language>::PrintProgram(size_t pc_pos, const uint8_t *mem,
 }
 
 template <typename Language>
+bool Simulation<Language>::SupportsCopyError() const {
+  return SupportsCopyErrorT<Language>::value;
+}
+
+template <typename Language>
 std::vector<uint8_t> Simulation<Language>::Parse(const std::string& program) {
   return Language::Parse(program);
 }
@@ -361,6 +418,8 @@ void Simulation<Language>::RunSimulation(
 
   DeviceMemory<uint8_t> programs(kSingleTapeSize * num_programs);
   DeviceMemory<unsigned long long> insn_count(1);
+  DeviceMemory<unsigned long long> copy_count(1);
+  DeviceMemory<unsigned long long> copy_error_count(1);
 
   CHECK(num_programs % 2 == 0);
 
@@ -379,6 +438,8 @@ void Simulation<Language>::RunSimulation(
 
   unsigned long long zero = 0;
   insn_count.Write(&zero, 1);
+  copy_count.Write(&zero, 1);
+  copy_error_count.Write(&zero, 1);
 
   unsigned long long total_ops = 0;
 
@@ -487,10 +548,19 @@ void Simulation<Language>::RunSimulation(
 
     shuf_idx.Write(s.data(), num_programs);
 
+    // Kernel selected via a function pointer (the template argument list
+    // contains a comma, which the RUN macro cannot take directly). The
+    // copy-tracking instantiation only exists for languages that opt in.
+    auto mutate_and_run = &MutateAndRunPrograms<Language, false>;
+    if constexpr (SupportsCopyErrorT<Language>::value) {
+      if (params.track_copies) {
+        mutate_and_run = &MutateAndRunPrograms<Language, true>;
+      }
+    }
     RUN((num_programs + 2 * kNumThreads - 1) / (2 * kNumThreads), kNumThreads,
-        MutateAndRunPrograms<Language>, programs.Get(), shuf_idx.Get(),
-        seed(epoch), params.mutation_prob, insn_count.Get(), num_programs,
-        num_indices);
+        mutate_and_run, programs.Get(), shuf_idx.Get(), seed(epoch),
+        params.mutation_prob, insn_count.Get(), num_programs, num_indices,
+        params.copy_error_prob, copy_count.Get(), copy_error_count.Get());
     num_runs += num_indices;
 
     if (epoch % params.callback_interval == 0) {
@@ -499,6 +569,10 @@ void Simulation<Language>::RunSimulation(
       unsigned long long insn;
       insn_count.Read(&insn, 1);
       total_ops += insn;
+      if (params.track_copies) {
+        copy_count.Read(&state.copy_ops, 1);
+        copy_error_count.Read(&state.copy_errors, 1);
+      }
       programs.Read(state.soup.data(), num_programs * kSingleTapeSize);
       Synchronize();
       size_t brotli_size = brotlified_data.size();
@@ -585,6 +659,10 @@ void Simulation<Language>::RunSimulation(
       num_runs = 0;
       start = std::chrono::high_resolution_clock::now();
       insn_count.Write(&zero, 1);
+      if (params.track_copies) {
+        copy_count.Write(&zero, 1);
+        copy_error_count.Write(&zero, 1);
+      }
     }
 
     if (params.reset_interval.has_value() &&
